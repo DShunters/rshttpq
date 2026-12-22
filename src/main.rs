@@ -275,7 +275,7 @@ fn process_request(
         (g.processing, g.deferred, g.available)
     };
     let should_queue = available
-        && (processing + deferred) >= shared.config.lcpp_nparallel
+        && processing.saturating_add(deferred) >= shared.config.lcpp_nparallel
         // If the client pipelined further data we cannot safely move the
         // stream into the queue, so fall back to direct forwarding.
         && !reader.has_pending();
@@ -460,7 +460,8 @@ fn dispatcher_loop(shared: &Shared, shutdown: &Arc<AtomicBool>) {
             let g = read_snapshot(&shared.metrics);
             (g.processing, g.deferred, g.available)
         };
-        let has_capacity = !available || (processing + deferred) < shared.config.lcpp_nparallel;
+        let has_capacity =
+            !available || processing.saturating_add(deferred) < shared.config.lcpp_nparallel;
         if has_capacity {
             let item = {
                 let mut q = lock_queue(&shared.queue);
