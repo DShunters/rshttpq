@@ -1,0 +1,16 @@
+[package]
+name = "rshttpq"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Synchronous HTTP/1.1 reverse-proxy with a request queue for llama.cpp (std only)"
+license = "GPL-3.0-or-later"
+
+# No external dependencies are permitted (see AGENTS.md §2).
+# Intentionally no [dependencies] section.
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
