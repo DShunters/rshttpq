@@ -6,12 +6,12 @@ A synchronous HTTP/1.1 reverse-proxy with a request queue for [llama.cpp](https:
 
 ## What it does
 
-`rshttpq` stands in front of a local llama.cpp server and smooths out bursts of requests:
+`rshttpq` stands in front of one or more local llama.cpp servers and smooths out bursts of requests:
 
 1. Accepts an HTTP/1.1 request from a client.
-2. Polls `http://127.0.0.1:LCPP_PORT/metrics` on a background thread.
-3. If llama.cpp has spare parallelism (`requests_processing + requests_deferred < LCPP_NPARALLEL`), the request is **proxied straight through** and the response is streamed back.
-4. If llama.cpp is at capacity, the request is **enqueued** (in RAM, and to a WAL file when `PERSISTENT=true`), the client connection is held, and the response is streamed back as soon as the request is actually dispatched.
+2. Polls `/metrics` on each configured upstream (one background thread per upstream).
+3. Picks an upstream with spare parallelism (`requests_processing + requests_deferred < LCPP_NPARALLEL`) using the `BALANCER_ALGO` strategy (round-robin or least-connections), and **proxies the request straight through**, streaming the response back.
+4. If every upstream is at capacity, the request is **enqueued** (in RAM, and to a WAL file when `PERSISTENT=true`), the client connection is held, and the response is streamed back as soon as the request is actually dispatched.
 5. In persistent mode the queue is written to a PostgreSQL-style write-ahead log (LSN, CRC-32, fsync, replay, truncation, rotation), so pending requests survive a crash/restart.
 
 ## Requirements
@@ -30,9 +30,15 @@ from environment variables (and optionally a `config.env` file) — there is no
 configuration file format beyond that.
 
 ```sh
-PERSISTENT=false LCPP_PORT=8080 LCPP_NPARALLEL=4 PROXY_PORT=8000 \
+PERSISTENT=false \
+  LCPP_UPSTREAMS=127.0.0.1:8080,127.0.0.1:8081 \
+  BALANCER_ALGO=least-connections \
+  LCPP_NPARALLEL=4 PROXY_PORT=8000 \
   ./target/release/rshttpq
 ```
+
+A single upstream can still be given via `LCPP_PORT=8080` (equivalent to
+`LCPP_UPSTREAMS=127.0.0.1:8080`).
 
 ## Configuration
 
@@ -42,8 +48,10 @@ lines). Invalid configuration is a startup error with a non-zero exit code.
 | Key | Required | Default | Description |
 |---|---|---|---|
 | `PERSISTENT` | yes | `false` | `true`/`false`. Enables the on-disk WAL. |
-| `LCPP_PORT` | yes | — | llama.cpp port (also the `/metrics` source). |
-| `LCPP_NPARALLEL` | yes | — | Parallelism threshold; queue when `processing + deferred >= LCPP_NPARALLEL`. |
+| `LCPP_UPSTREAMS` | yes* | — | Comma-separated llama.cpp endpoints: `host:port` (or just `port` → `127.0.0.1:port`). Each is polled at `/metrics` and load-balanced. |
+| `LCPP_PORT` | yes* | — | Fallback: if `LCPP_UPSTREAMS` is unset, used as the single upstream `127.0.0.1:LCPP_PORT`. |
+| `LCPP_NPARALLEL` | yes | — | Parallelism threshold **per upstream**; queue when `processing + deferred >= LCPP_NPARALLEL`. |
+| `BALANCER_ALGO` | no | `round-robin` | Upstream selection: `round-robin` or `least-connections` (case-insensitive; aliases `rr`, `least`). |
 | `PROXY_PORT` | yes | — | Port the proxy listens on. |
 | `PROXY_BIND` | no | `127.0.0.1` | Bind address (localhost-only by default). |
 | `WAL_DIR` | no | `./wal` | Directory for WAL files. |
@@ -56,14 +64,23 @@ lines). Invalid configuration is a startup error with a non-zero exit code.
 | `CLIENT_TOTAL_TIMEOUT_SECS` | no | `600` | Total timeout waiting for a response. |
 | `MAX_CONCURRENT_CONNECTIONS` | no | `256` | Cap on simultaneous connections (DoS protection). |
 
+\* Set at least one of `LCPP_UPSTREAMS` / `LCPP_PORT`; `LCPP_UPSTREAMS` takes
+precedence and the list must not be empty.
+
 If `PROXY_BIND` is not a loopback address, `PROXY_ALLOWED_CIDRS` must also be set
 (see [`AGENTS.md`](AGENTS.md) §9).
 
 ## How it works
 
-- **Threads** (`std::thread`): an accept loop, a metrics poller, a dispatcher,
-  and one thread per client connection. Shared state is `Arc<Mutex<..>>` /
-  `Arc<RwLock<..>>`; the hot path reads the metrics snapshot lock-free.
+- **Threads** (`std::thread`): an accept loop, a metrics poller per upstream,
+  a dispatcher, and one thread per client connection. Shared state is
+  `Arc<Mutex<..>>` / `Arc<RwLock<..>>`; the hot path reads the metrics snapshot
+  lock-free.
+- **Balancing**: with multiple upstreams, `BALANCER_ALGO` picks the target —
+  `round-robin` rotates through upstreams with spare capacity, or
+  `least-connections` chooses the one with the fewest in-flight requests. An
+  upstream whose metrics are unavailable is treated as having capacity
+  (fail-open).
 - **Queue**: a strictly FIFO `VecDeque` with count, byte, and TTL bounds.
   Overflow returns `503`; expiry returns `504`.
 - **WAL**: append-only, CRC-32 (IEEE) protected records, fsynced on enqueue,
@@ -85,9 +102,9 @@ cargo fmt --check
 ```
 
 The suite includes unit tests (HTTP parser, chunked decoder, CRC-32, WAL
-replay, queue) and integration tests that run the proxy against a mock
-llama.cpp covering the direct path, queue-then-dispatch, overflow, TTL expiry,
-and WAL restart/replay.
+replay, queue, balancer selection) and integration tests that run the proxy
+against a mock llama.cpp covering the direct path, round-robin distribution,
+queue-then-dispatch, overflow, TTL expiry, and WAL restart/replay.
 
 ## License
 

@@ -20,13 +20,13 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use config::Config;
+use config::{Config, UpstreamConfig};
 use error::Error;
 use http::{Reader, Request, method_allowed, parse_request, write_error_response};
-use metrics::{MetricsShared, MetricsSnapshot, read_snapshot, start_poller};
+use metrics::{UpstreamPool, start_pollers};
 use proxy::forward_and_stream;
 use queue::{DispatchOutcome, Queue, QueueShared, QueuedRequest, lock_queue};
 use wal::{Wal, replay};
@@ -36,7 +36,7 @@ use wal::{Wal, replay};
 struct Shared {
     config: Config,
     queue: QueueShared,
-    metrics: MetricsShared,
+    pool: Arc<UpstreamPool>,
     wal: Option<Arc<Mutex<Wal>>>,
     connections: Arc<AtomicUsize>,
 }
@@ -132,19 +132,18 @@ fn run(cfg: &Config, shutdown: &Arc<AtomicBool>) -> Result<(), Error> {
         None
     };
 
-    let metrics: MetricsShared = Arc::new(RwLock::new(MetricsSnapshot::default()));
-    let _poller = start_poller(
-        metrics.clone(),
-        cfg.lcpp_port,
-        cfg.metrics_poll_ms,
-        shutdown.clone(),
-    );
+    let pool = Arc::new(UpstreamPool::new(
+        cfg.upstreams.clone(),
+        cfg.lcpp_nparallel,
+        cfg.balancer_algo,
+    ));
+    let _pollers = start_pollers(&pool, cfg.metrics_poll_ms, shutdown);
 
     let connections = Arc::new(AtomicUsize::new(0));
     let shared = Shared {
         config: cfg.clone(),
         queue: queue.clone(),
-        metrics: metrics.clone(),
+        pool: pool.clone(),
         wal: wal.clone(),
         connections: connections.clone(),
     };
@@ -156,9 +155,15 @@ fn run(cfg: &Config, shutdown: &Arc<AtomicBool>) -> Result<(), Error> {
 
     let bind_addr = format!("{}:{}", cfg.proxy_bind, cfg.proxy_port);
     let listener = TcpListener::bind(&bind_addr).map_err(Error::Io)?;
+    let upstream_list: Vec<String> = cfg
+        .upstreams
+        .iter()
+        .map(UpstreamConfig::host_port)
+        .collect();
     logging::info(&format!(
-        "proxy listening on {bind_addr} (upstream 127.0.0.1:{})",
-        cfg.lcpp_port
+        "proxy listening on {bind_addr} (upstreams: {}, balancer: {})",
+        upstream_list.join(", "),
+        cfg.balancer_algo.name()
     ));
 
     for stream in listener.incoming() {
@@ -270,12 +275,10 @@ fn process_request(
         return None;
     }
 
-    let (processing, deferred, available) = {
-        let g = read_snapshot(&shared.metrics);
-        (g.processing, g.deferred, g.available)
-    };
-    let should_queue = available
-        && processing.saturating_add(deferred) >= shared.config.lcpp_nparallel
+    // Round-robin pick an upstream with spare capacity. If none has capacity
+    // (and we can move the stream into the queue), enqueue and wait.
+    let picked = shared.pool.pick();
+    let should_queue = picked.is_none()
         // If the client pipelined further data we cannot safely move the
         // stream into the queue, so fall back to direct forwarding.
         && !reader.has_pending();
@@ -283,13 +286,19 @@ fn process_request(
     if should_queue {
         enqueue_and_wait(shared, reader, req, client_addr, start, total_timeout)
     } else {
+        let idx = picked.unwrap_or(0);
+        let upstream = shared.pool.get(idx);
+        shared.pool.begin(idx);
         let mut response_started = false;
-        match forward_and_stream(
+        let outcome = forward_and_stream(
             req,
             reader.get_mut(),
-            shared.config.lcpp_port,
+            &upstream.host,
+            upstream.port,
             &mut response_started,
-        ) {
+        );
+        shared.pool.end(idx);
+        match outcome {
             Ok(keep_alive) => {
                 audit_request(client_addr, &req.method, &req.path, None, None, 200, start);
                 if keep_alive { Some(reader) } else { None }
@@ -455,20 +464,23 @@ fn dispatcher_loop(shared: &Shared, shutdown: &Arc<AtomicBool>) {
             ]);
         }
 
-        // 2. Dispatch the head if there is capacity (or metrics are down).
-        let (processing, deferred, available) = {
-            let g = read_snapshot(&shared.metrics);
-            (g.processing, g.deferred, g.available)
+        // 2. Dispatch the head to an upstream with capacity (round-robin).
+        //    Only consult the pool (and advance the round-robin cursor) when a
+        //    request is actually queued, so the dispatcher does not desync the
+        //    cursor shared with the direct path.
+        let has_pending = {
+            let q = lock_queue(&shared.queue);
+            !q.is_empty()
         };
-        let has_capacity =
-            !available || processing.saturating_add(deferred) < shared.config.lcpp_nparallel;
-        if has_capacity {
-            let item = {
-                let mut q = lock_queue(&shared.queue);
-                q.pop_front()
-            };
-            if let Some(item) = item {
-                dispatch_one(shared, item);
+        if has_pending {
+            if let Some(idx) = shared.pool.pick() {
+                let item = {
+                    let mut q = lock_queue(&shared.queue);
+                    q.pop_front()
+                };
+                if let Some(item) = item {
+                    dispatch_one(shared, item, idx);
+                }
             }
         }
 
@@ -489,16 +501,22 @@ fn dispatcher_loop(shared: &Shared, shutdown: &Arc<AtomicBool>) {
     }
 }
 
-/// Forward a single queued request to the upstream and report the outcome.
-fn dispatch_one(shared: &Shared, mut item: QueuedRequest) {
+/// Forward a single queued request to the chosen upstream and report the
+/// outcome.
+fn dispatch_one(shared: &Shared, mut item: QueuedRequest, upstream_idx: usize) {
     let req = item.to_request();
+    let upstream = shared.pool.get(upstream_idx);
+    shared.pool.begin(upstream_idx);
     let mut response_started = false;
-    let keep_alive = match forward_and_stream(
+    let outcome = forward_and_stream(
         &req,
         &mut item.stream,
-        shared.config.lcpp_port,
+        &upstream.host,
+        upstream.port,
         &mut response_started,
-    ) {
+    );
+    shared.pool.end(upstream_idx);
+    let keep_alive = match outcome {
         Ok(ka) => ka,
         Err(e) => {
             if !response_started {
@@ -580,6 +598,8 @@ mod integration {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    use crate::config::{BalancerAlgo, UpstreamConfig};
 
     /// Find a free TCP port on loopback.
     fn free_port() -> u16 {
@@ -674,7 +694,11 @@ mod integration {
     fn base_config(proxy_port: u16, lcpp_port: u16) -> Config {
         Config {
             persistent: false,
-            lcpp_port,
+            upstreams: vec![UpstreamConfig {
+                host: "127.0.0.1".to_string(),
+                port: lcpp_port,
+            }],
+            balancer_algo: BalancerAlgo::RoundRobin,
             lcpp_nparallel: 4,
             proxy_port,
             proxy_bind: "127.0.0.1".into(),
@@ -778,6 +802,42 @@ mod integration {
         assert!(resp.starts_with("HTTP/1.1 200"), "resp: {resp}");
         assert!(resp.contains("echo:/direct"), "resp: {resp}");
         assert_eq!(non_metrics.load(Ordering::Relaxed), 1);
+        shutdown.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn round_robin_distributes_across_upstreams() {
+        let p1 = Arc::new(AtomicU32::new(0));
+        let n1 = Arc::new(AtomicUsize::new(0));
+        let mock1 = start_mock(p1.clone(), n1.clone());
+        let p2 = Arc::new(AtomicU32::new(0));
+        let n2 = Arc::new(AtomicUsize::new(0));
+        let mock2 = start_mock(p2.clone(), n2.clone());
+        assert!(wait_for_port(mock1.port, Duration::from_secs(3)));
+        assert!(wait_for_port(mock2.port, Duration::from_secs(3)));
+
+        let proxy_port = free_port();
+        let mut cfg = base_config(proxy_port, mock1.port);
+        cfg.upstreams.push(UpstreamConfig {
+            host: "127.0.0.1".to_string(),
+            port: mock2.port,
+        });
+        let shutdown = start_proxy(cfg);
+        assert!(wait_for_port(proxy_port, Duration::from_secs(3)));
+        std::thread::sleep(Duration::from_millis(300));
+
+        for i in 0..8 {
+            let resp = send_and_read(
+                proxy_port,
+                &format!("GET /rr{i} HTTP/1.1\r\nHost: x\r\n\r\n"),
+            );
+            assert!(resp.starts_with("HTTP/1.1 200"), "resp: {resp}");
+        }
+        let total = n1.load(Ordering::Relaxed) + n2.load(Ordering::Relaxed);
+        assert_eq!(total, 8, "all requests forwarded, got {total}");
+        // Round-robin should reach both upstreams.
+        assert!(n1.load(Ordering::Relaxed) > 0, "upstream 1 got no requests");
+        assert!(n2.load(Ordering::Relaxed) > 0, "upstream 2 got no requests");
         shutdown.store(true, Ordering::Relaxed);
     }
 

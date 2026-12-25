@@ -6,14 +6,16 @@
 ## 1. Цель проекта
 
 Синхронный HTTP/1.1 reverse-proxy на чистом Rust `std` (без внешних crates),
-стоящий перед локальным сервером llama.cpp. Прокси:
+стоящий перед одним или несколькими серверами llama.cpp. Прокси:
 
 1. принимает HTTP-запрос от клиента;
-2. опрашивает `http://127.0.0.1:LCPP_PORT/metrics` llama.cpp;
-3. если на llama.cpp нет нагрузки (выполняющихся + отложенных запросов `< LCPP_NPARALLEL`) —
-   прозрачно проксирует запрос на `LCPP_PORT`;
-4. если нагрузка есть — кладёт запрос в очередь (RAM), удерживает соединение клиента
-   и стримит ответ после фактической отправки запроса в llama.cpp;
+2. опрашивает `/metrics` каждого llama.cpp (upstream'а из `LCPP_UPSTREAMS`);
+3. выбирает upstream по `BALANCER_ALGO` (round-robin или least-connections),
+   пропуская занятые; если у выбранного llama.cpp нет нагрузки
+   (выполняющихся + отложенных запросов `< LCPP_NPARALLEL`) —
+   прозрачно проксирует запрос на него;
+4. если все upstream'ы заняты — кладёт запрос в очередь (RAM), удерживает соединение
+   клиента и стримит ответ после фактической отправки запроса в llama.cpp;
 5. в persistent-режиме (`PERSISTENT=true`) очередь дополнительно пишется в WAL-файл
    с логикой, сходной с WAL PostgreSQL (LSN, CRC, fsync, replay, truncation).
 
@@ -40,8 +42,10 @@
 | Ключ | Обязательный | Значение по умолчанию | Описание |
 |---|---|---|---|
 | `PERSISTENT` | да | `false` | `true`/`false`. Включает WAL на диске |
-| `LCPP_PORT` | да | — | Порт llama.cpp (туда же берётся `/metrics`) |
-| `LCPP_NPARALLEL` | да | — | Порог параллельности llama.cpp; очередь, если `requests_processing + requests_deferred >= LCPP_NPARALLEL` |
+| `LCPP_UPSTREAMS` | да* | — | Список upstream'ов через запятую: `host:port` (или просто `port` → `127.0.0.1:port`). Каждый upstream — отдельный llama.cpp; `/metrics` опрашивается с каждого. Алгоритм балансировки задаётся `BALANCER_ALGO` |
+| `LCPP_PORT` | да* | — | Fallback: если `LCPP_UPSTREAMS` не задан, используется как единственный upstream `127.0.0.1:LCPP_PORT` |
+| `LCPP_NPARALLEL` | да | — | Порог параллельности **на один upstream**; запрос в очередь, если у выбранного upstream `requests_processing + requests_deferred >= LCPP_NPARALLEL` |
+| `BALANCER_ALGO` | нет | `round-robin` | Алгоритм выбора upstream: `round-robin` (по очереди по свободным слотам) или `least-connections` (upstream с минимальным числом in-flight запросов). Нечувствителен к регистру; алиасы: `rr`, `least` |
 | `PROXY_PORT` | да | — | Порт прослушивания прокси |
 | `PROXY_BIND` | нет | `127.0.0.1` | Адрес привязки (безопасность по умолчанию — только localhost) |
 | `WAL_DIR` | нет | `./wal` | Каталог WAL-файлов |
@@ -53,6 +57,9 @@
 | `CLIENT_IDLE_TIMEOUT_SECS` | нет | `60` | Таймаут простоя соединения |
 | `CLIENT_TOTAL_TIMEOUT_SECS` | нет | `600` | Общий таймаут на ожидание ответа (LLM-генерация долгая) |
 | `MAX_CONCURRENT_CONNECTIONS` | нет | `256` | Потолок одновременных соединений (DoS-защита) |
+
+\* — достаточно задать один из `LCPP_UPSTREAMS` / `LCPP_PORT`; `LCPP_UPSTREAMS`
+имеет приоритет. Список upstream'ов не может быть пустым (startup error).
 
 ## 4. Контракт llama.cpp `/metrics`
 
@@ -68,11 +75,11 @@ llamacpp:requests_deferred <N>     # запросы, отложенные вну
 
 Правила:
 
-- Запрос: `GET /metrics HTTP/1.1`, заголовки `Host: 127.0.0.1:LCPP_PORT`,
-  `Accept: text/plain`, таймаут 2 с.
-- Кэширование: отдельный poller-тред обновляет `Arc<RwLock<MetricsSnapshot>>`
-  каждые `METRICS_POLL_MS`; обработчик запросов читает snapshot без блокировок
-  на горячем пути.
+- Запрос: `GET /metrics HTTP/1.1`, заголовки `Host: <host:port>` (host/port
+  выбранного upstream'а), `Accept: text/plain`, таймаут 2 с.
+- Кэширование: по одному poller-треду на upstream'а; каждый обновляет собственный
+  `Arc<RwLock<MetricsSnapshot>>` каждые `METRICS_POLL_MS`; обработчик запросов
+  читает snapshot без блокировок на горячем пути.
 - **Fail-open при недоступности метрик** (404/501/таймаут/ошибка соединения):
   запрос проксируется напрямую; ошибка метрик логируется. Если и прямой запрос
   не удался — клиенту `502 Bad Gateway`.
@@ -87,17 +94,32 @@ llamacpp:requests_deferred <N>     # запросы, отложенные вну
 ```
 accept -> parse HTTP/1.1 request (with limits, see §7)
        -> security checks (method allow-list, size limits, client allow-list)
-       -> read MetricsSnapshot
-       -> if processing + deferred < LCPP_NPARALLEL:
-              forward to LCPP_PORT, stream response back (hop-by-hop headers per §7)
-          else:
+       -> pick upstream per BALANCER_ALGO, skipping upstreams whose snapshot
+          shows full load (processing + deferred >= LCPP_NPARALLEL); an
+          unavailable snapshot is treated as having capacity (fail-open)
+       -> if a free upstream was found:
+              forward to it, stream response back (hop-by-hop headers per §7)
+          else (all upstreams full):
               enqueue (RAM always; WAL if PERSISTENT=true)
               -> if queue full or body over limit: 503 Service Unavailable
               -> wait (bounded by CLIENT_TOTAL_TIMEOUT_SECS) for dispatch
-              -> dispatcher thread: when snapshot shows capacity, pop FIFO head,
-                 forward to LCPP_PORT, stream response to the held client
+              -> dispatcher thread: when the pool has a free upstream again,
+                 pop FIFO head, forward to the picked upstream, stream the
+                 response to the held client
               -> on TTL/total timeout: 504 Gateway Timeout (request removed from queue)
 ```
+
+- Pool: `Arc<UpstreamPool>` — список upstream'ов, у каждого собственный
+  `MetricsSnapshot`, обновляемый отдельным poller-тредом (по одному на upstream).
+- Выбор upstream'а задаётся `BALANCER_ALGO` (по умолчанию `round-robin`):
+  - **round-robin** — курсор `AtomicUsize` сдвигается на каждый запрос, поиск
+    идёт от курсора по кругу, первый upstream со свободным слотом берётся,
+    курсор продвигается сразу за него.
+  - **least-connections** — среди upstream'ов со свободным слотом выбирается
+    тот, у которого меньше всего in-flight запросов (счётчик `active` на
+    upstream, инкрементируется на время `forward_and_stream` и в обоих путях —
+    прямом и из очереди); при равенстве побеждает ближайший к курсору.
+  - В обоих случаях, если все upstream'ы заняты — запрос в очередь.
 
 - Очередь строго **FIFO** (`VecDeque`), глобальная, `Arc<Mutex<Queue>>`.
 - Каждый элемент очереди: `id` (монотонный `u64`), `lsn` (если WAL), `enqueued_at`,
@@ -172,7 +194,7 @@ accept -> parse HTTP/1.1 request (with limits, see §7)
   `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`) не пробрасываются
   как есть: удаляются, `Transfer-Encoding`/`Content-Length` пересчитываются для
   каждого направления.
-- `Host` на upstream перезаписывается на `127.0.0.1:LCPP_PORT`.
+- `Host` на upstream перезаписывается на `host:port` выбранного upstream'а.
 - Keep-alive: после ответа соединение переиспользуется до таймаута/`Connection: close`.
 - HTTP/1.0 принимается без keep-alive; HTTP/2/3 отклоняются (`400` с текстом).
 - Ошибки прокси — минимальные страницы без stack traces; на ответы, сгенерированные
@@ -205,7 +227,7 @@ https://owasp.org/www-project-application-security-verification-standard/
 
 | OWASP | Требование в этом проекте |
 |---|---|
-| A01 Broken Access Control | Привязка к `127.0.0.1` по умолчанию; опциональный allow-list CIDR клиентов; прокси не даёт доступа к портам, отличным от `LCPP_PORT` (SSRF-поверхность = 0, upstream фиксирован конфигом, никогда не из запроса) |
+| A01 Broken Access Control | Привязка к `127.0.0.1` по умолчанию; опциональный allow-list CIDR клиентов; прокси не даёт доступа к портам, отличным от настроенных upstream'ов (SSRF-поверхность = 0, upstream'ы фиксированы конфигом, никогда не из запроса) |
 | A02 Cryptographic Failures | Секреты/тела запросов не логируются; TLS — на внешнем edge (документировать); WAL-файлы `0600` |
 | A03 Injection | Строгий парсер HTTP (§7): CRLF-injection, smuggling, oversized input — все отклоняются; нет shell/eval/SQL; length-prefixed WAL-парсинг с bounds-проверками |
 | A04 Insecure Design | Ограниченная очередь (count + bytes + TTL), backpressure (`503`), rate/DoS limits (§10), fail-open только для метрик, fail-closed для malformed input |

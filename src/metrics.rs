@@ -6,12 +6,13 @@
 //! fails open (forwards directly) per AGENTS.md §4.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::config::{BalancerAlgo, UpstreamConfig};
 use crate::error::Error;
 use crate::logging;
 
@@ -39,6 +40,138 @@ pub fn read_snapshot(shared: &MetricsShared) -> RwLockReadGuard<'_, MetricsSnaps
 /// Acquire a write guard, recovering from (unlikely) lock poisoning.
 pub fn write_snapshot(shared: &MetricsShared) -> RwLockWriteGuard<'_, MetricsSnapshot> {
     shared.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A single upstream endpoint together with its live metrics snapshot.
+#[derive(Debug)]
+pub struct Upstream {
+    /// Host (IP or hostname).
+    pub host: String,
+    /// Port.
+    pub port: u16,
+    /// Live load snapshot, refreshed by the poller thread.
+    pub metrics: MetricsShared,
+    /// Number of requests currently in flight to this upstream (used by the
+    /// least-connections balancer).
+    active: AtomicUsize,
+}
+
+/// A pool of upstream endpoints with capacity-aware selection.
+///
+/// Each upstream carries its own [`MetricsSnapshot`], refreshed by a dedicated
+/// poller thread. [`UpstreamPool::pick`] returns an upstream that still has
+/// spare capacity, chosen according to the configured [`BalancerAlgo`]
+/// (round-robin or least-connections), so requests avoid overloaded upstreams.
+#[derive(Debug)]
+pub struct UpstreamPool {
+    upstreams: Vec<Upstream>,
+    rr: AtomicUsize,
+    nparallel: u32,
+    algo: BalancerAlgo,
+}
+
+impl UpstreamPool {
+    /// Build a pool from the configured upstreams. Each gets a fresh (initially
+    /// unavailable) snapshot.
+    pub fn new(configs: Vec<UpstreamConfig>, nparallel: u32, algo: BalancerAlgo) -> Self {
+        let upstreams = configs
+            .into_iter()
+            .map(|c| Upstream {
+                host: c.host,
+                port: c.port,
+                metrics: Arc::new(RwLock::new(MetricsSnapshot::default())),
+                active: AtomicUsize::new(0),
+            })
+            .collect();
+        UpstreamPool {
+            upstreams,
+            rr: AtomicUsize::new(0),
+            nparallel,
+            algo,
+        }
+    }
+
+    /// The upstream at `idx` (caller must ensure `idx < len()`).
+    pub fn get(&self, idx: usize) -> &Upstream {
+        &self.upstreams[idx]
+    }
+
+    /// Mark a request as in flight to upstream `idx` (least-connections
+    /// bookkeeping). Pair with [`UpstreamPool::end`].
+    pub fn begin(&self, idx: usize) {
+        self.upstreams[idx].active.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Mark a request as completed for upstream `idx`.
+    ///
+    /// Saturating: a `begin`/`end` imbalance can never underflow the counter.
+    pub fn end(&self, idx: usize) {
+        let active = &self.upstreams[idx].active;
+        let mut cur = active.load(Ordering::Relaxed);
+        while cur > 0 {
+            match active.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    /// Select an upstream with spare capacity per the configured algorithm.
+    ///
+    /// Returns `None` only when every upstream is reporting full load
+    /// (`processing + deferred >= nparallel`); an unavailable snapshot is
+    /// treated as having capacity (fail-open).
+    pub fn pick(&self) -> Option<usize> {
+        let n = self.upstreams.len();
+        if n == 0 {
+            return None;
+        }
+        let start = self.rr.fetch_add(1, Ordering::Relaxed) % n;
+        let chosen = match self.algo {
+            BalancerAlgo::RoundRobin => self.pick_round_robin(n, start),
+            BalancerAlgo::LeastConnections => self.pick_least_connections(n, start),
+        };
+        if let Some(idx) = chosen {
+            // Continue the rotation just past the chosen upstream so the next
+            // request starts where this one left off (also the least-connections
+            // tie-break starting point).
+            self.rr.store((idx + 1) % n, Ordering::Relaxed);
+        }
+        chosen
+    }
+
+    /// Round-robin: the first upstream with spare capacity, starting at `start`.
+    fn pick_round_robin(&self, n: usize, start: usize) -> Option<usize> {
+        (0..n)
+            .find(|&i| self.has_capacity((start + i) % n))
+            .map(|i| (start + i) % n)
+    }
+
+    /// Least-connections: the upstream with the fewest in-flight requests among
+    /// those with spare capacity; ties resolved by scan order from `start`.
+    fn pick_least_connections(&self, n: usize, start: usize) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut best_active = usize::MAX;
+        for i in 0..n {
+            let idx = (start + i) % n;
+            if !self.has_capacity(idx) {
+                continue;
+            }
+            let active = self.upstreams[idx].active.load(Ordering::Relaxed);
+            if active < best_active {
+                best_active = active;
+                best = Some(idx);
+            }
+        }
+        best
+    }
+
+    /// Whether upstream `idx` can take another request (metrics gate; an
+    /// unavailable snapshot is treated as having capacity — fail-open).
+    fn has_capacity(&self, idx: usize) -> bool {
+        let g = read_snapshot(&self.upstreams[idx].metrics);
+        !g.available || g.processing.saturating_add(g.deferred) < self.nparallel
+    }
 }
 
 /// Parse Prometheus text, returning `(requests_processing, requests_deferred)`.
@@ -81,9 +214,14 @@ fn gauge_to_u32(value: f64) -> u32 {
     }
 }
 
-/// Fetch and parse `/metrics` from llama.cpp with a 2 s timeout.
-pub fn fetch_metrics(lcpp_port: u16) -> Result<(u32, u32), Error> {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, lcpp_port));
+/// Fetch and parse `/metrics` from an upstream with a 2 s timeout.
+pub fn fetch_metrics(host: &str, port: u16) -> Result<(u32, u32), Error> {
+    let host_port = format!("{host}:{port}");
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| Error::Metrics(format!("resolve {host_port}: {e}")))?
+        .next()
+        .ok_or_else(|| Error::Metrics(format!("no address for {host_port}")))?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|e| Error::Metrics(format!("connect: {e}")))?;
     stream
@@ -94,7 +232,7 @@ pub fn fetch_metrics(lcpp_port: u16) -> Result<(u32, u32), Error> {
         .map_err(|e| Error::Metrics(format!("set_write_timeout: {e}")))?;
 
     let req = format!(
-        "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{lcpp_port}\r\nAccept: text/plain\r\nConnection: close\r\n\r\n"
+        "GET /metrics HTTP/1.1\r\nHost: {host_port}\r\nAccept: text/plain\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(req.as_bytes())
@@ -158,11 +296,13 @@ fn dechunk(raw: &str) -> String {
     out
 }
 
-/// Spawn the metrics poller thread. Performs an immediate initial fetch, then
-/// refreshes every `poll_ms` milliseconds until `shutdown` is set.
+/// Spawn a metrics poller thread for a single upstream. Performs an immediate
+/// initial fetch, then refreshes every `poll_ms` milliseconds until `shutdown`
+/// is set.
 pub fn start_poller(
+    host: String,
+    port: u16,
     shared: MetricsShared,
-    lcpp_port: u16,
     poll_ms: u64,
     shutdown: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
@@ -171,7 +311,7 @@ pub fn start_poller(
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            match fetch_metrics(lcpp_port) {
+            match fetch_metrics(&host, port) {
                 Ok((processing, deferred)) => {
                     let mut s = write_snapshot(&shared);
                     s.processing = processing;
@@ -181,7 +321,9 @@ pub fn start_poller(
                 }
                 Err(e) => {
                     // Fail-open: log and mark unavailable so requests forward directly.
-                    logging::warn(&format!("metrics poll failed (fail-open): {e}"));
+                    logging::warn(&format!(
+                        "metrics poll failed ({host}:{port}, fail-open): {e}"
+                    ));
                     let mut s = write_snapshot(&shared);
                     s.available = false;
                 }
@@ -189,6 +331,26 @@ pub fn start_poller(
             thread::sleep(Duration::from_millis(poll_ms));
         }
     })
+}
+
+/// Spawn one poller thread per upstream in the pool.
+pub fn start_pollers(
+    pool: &UpstreamPool,
+    poll_ms: u64,
+    shutdown: &Arc<AtomicBool>,
+) -> Vec<JoinHandle<()>> {
+    pool.upstreams
+        .iter()
+        .map(|up| {
+            start_poller(
+                up.host.clone(),
+                up.port,
+                up.metrics.clone(),
+                poll_ms,
+                shutdown.clone(),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -259,5 +421,134 @@ llamacpp:some_other_metric 99
         let (tx, rx) = mpsc::channel::<u32>();
         tx.send(1).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(1));
+    }
+
+    fn pool_with(count: usize, nparallel: u32) -> UpstreamPool {
+        pool_with_algo(count, nparallel, BalancerAlgo::RoundRobin)
+    }
+
+    fn pool_with_algo(count: usize, nparallel: u32, algo: BalancerAlgo) -> UpstreamPool {
+        let configs = (0..count)
+            .map(|i| UpstreamConfig {
+                host: "127.0.0.1".to_string(),
+                port: u16::try_from(8000 + i).unwrap(),
+            })
+            .collect();
+        UpstreamPool::new(configs, nparallel, algo)
+    }
+
+    /// Bump upstream `idx`'s in-flight count to `n`.
+    fn set_active(pool: &UpstreamPool, idx: usize, n: usize) {
+        for _ in 0..n {
+            pool.begin(idx);
+        }
+    }
+
+    /// Set an upstream's snapshot to (processing, deferred, available).
+    fn set_load(pool: &UpstreamPool, idx: usize, processing: u32, deferred: u32, available: bool) {
+        let mut s = write_snapshot(&pool.get(idx).metrics);
+        s.processing = processing;
+        s.deferred = deferred;
+        s.available = available;
+    }
+
+    #[test]
+    fn pick_round_robin_when_all_have_capacity() {
+        let pool = pool_with(3, 4);
+        for i in 0..3 {
+            set_load(&pool, i, 0, 0, true);
+        }
+        // All have capacity; expect a clean rotation 0,1,2,0,1,2.
+        let picks: Vec<usize> = (0..6).map(|_| pool.pick().unwrap()).collect();
+        assert_eq!(picks, vec![0, 1, 2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn pick_skips_full_upstream() {
+        let pool = pool_with(3, 2);
+        set_load(&pool, 0, 2, 0, true); // full
+        set_load(&pool, 1, 0, 0, true);
+        set_load(&pool, 2, 0, 0, true);
+        // Upstream 0 is full; picks should only be 1 or 2, both used.
+        let picks: Vec<usize> = (0..8).map(|_| pool.pick().unwrap()).collect();
+        assert!(!picks.contains(&0));
+        assert!(picks.contains(&1));
+        assert!(picks.contains(&2));
+    }
+
+    #[test]
+    fn pick_none_when_all_full() {
+        let pool = pool_with(2, 1);
+        set_load(&pool, 0, 1, 0, true);
+        set_load(&pool, 1, 0, 1, true);
+        assert_eq!(pool.pick(), None);
+    }
+
+    #[test]
+    fn pick_treats_unavailable_as_capacity() {
+        let pool = pool_with(2, 1);
+        // Both unavailable (fail-open) → both selectable.
+        set_load(&pool, 0, 99, 99, false);
+        set_load(&pool, 1, 99, 99, false);
+        assert!(pool.pick().is_some());
+    }
+
+    #[test]
+    fn pick_empty_pool_is_none() {
+        let pool = pool_with(0, 4);
+        assert_eq!(pool.pick(), None);
+    }
+
+    #[test]
+    fn least_connections_picks_least_loaded() {
+        let pool = pool_with_algo(2, 4, BalancerAlgo::LeastConnections);
+        set_load(&pool, 0, 0, 0, true);
+        set_load(&pool, 1, 0, 0, true);
+        set_active(&pool, 0, 5);
+        set_active(&pool, 1, 2);
+        // Both have capacity; upstream 1 has fewer in-flight requests.
+        assert_eq!(pool.pick(), Some(1));
+    }
+
+    #[test]
+    fn least_connections_skips_full_upstream() {
+        let pool = pool_with_algo(2, 1, BalancerAlgo::LeastConnections);
+        set_load(&pool, 0, 1, 0, true); // full
+        set_load(&pool, 1, 0, 0, true);
+        set_active(&pool, 1, 10); // heavily loaded but the only one with capacity
+        assert_eq!(pool.pick(), Some(1));
+    }
+
+    #[test]
+    fn least_connections_none_when_all_full() {
+        let pool = pool_with_algo(2, 1, BalancerAlgo::LeastConnections);
+        set_load(&pool, 0, 1, 0, true);
+        set_load(&pool, 1, 0, 1, true);
+        assert_eq!(pool.pick(), None);
+    }
+
+    #[test]
+    fn least_connections_tie_prefers_cursor_start() {
+        let pool = pool_with_algo(3, 4, BalancerAlgo::LeastConnections);
+        for i in 0..3 {
+            set_load(&pool, i, 0, 0, true);
+        }
+        // All equal load; the first pick starts at cursor 0.
+        assert_eq!(pool.pick(), Some(0));
+    }
+
+    #[test]
+    fn begin_end_affects_selection() {
+        let pool = pool_with_algo(2, 4, BalancerAlgo::LeastConnections);
+        set_load(&pool, 0, 0, 0, true);
+        set_load(&pool, 1, 0, 0, true);
+        pool.begin(0);
+        pool.begin(0);
+        // upstream 0 now has 2 in-flight, upstream 1 has 0 → pick 1.
+        assert_eq!(pool.pick(), Some(1));
+        pool.end(0);
+        pool.end(0);
+        // back to equal load → next pick (cursor now at 0) returns 0.
+        assert_eq!(pool.pick(), Some(0));
     }
 }
