@@ -9,13 +9,63 @@ use std::str::FromStr;
 
 use crate::error::Error;
 
+/// A single upstream LLM API endpoint.
+#[derive(Debug, Clone)]
+pub struct UpstreamConfig {
+    /// Host (IP or hostname).
+    pub host: String,
+    /// Port.
+    pub port: u16,
+}
+
+impl UpstreamConfig {
+    /// `host:port` string used for the `Host` header and socket resolution.
+    pub fn host_port(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// Load-balancing algorithm used to choose an upstream for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BalancerAlgo {
+    /// Rotate through upstreams in order, skipping those at full load.
+    #[default]
+    RoundRobin,
+    /// Pick the upstream with the fewest in-flight requests.
+    LeastConnections,
+}
+
+impl BalancerAlgo {
+    /// Parse the `BALANCER_ALGO` value (case-insensitive, tolerant of common
+    /// aliases).
+    pub fn parse(raw: &str) -> Result<Self, Error> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "round-robin" | "roundrobin" | "rr" => Ok(Self::RoundRobin),
+            "least-connections" | "least_connections" | "least" => Ok(Self::LeastConnections),
+            other => Err(Error::Config(format!(
+                "BALANCER_ALGO must be `round-robin` or `least-connections`, got `{other}`"
+            ))),
+        }
+    }
+
+    /// Human-readable name (for startup logging).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RoundRobin => "round-robin",
+            Self::LeastConnections => "least-connections",
+        }
+    }
+}
+
 /// Parsed, validated configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Enable on-disk WAL (persistent mode).
     pub persistent: bool,
-    /// llama.cpp port (also the `/metrics` source).
-    pub lcpp_port: u16,
+    /// Upstream LLM API endpoints.
+    pub upstreams: Vec<UpstreamConfig>,
+    /// Load-balancing algorithm (round-robin or least-connections).
+    pub balancer_algo: BalancerAlgo,
     /// Parallelism threshold: queue when `processing + deferred >= nparallel`.
     pub lcpp_nparallel: u32,
     /// Port the proxy listens on.
@@ -59,7 +109,11 @@ impl Config {
     ) -> Result<Self, Error> {
         // Required fields.
         let persistent = parse_bool(&lookup(env, file, "PERSISTENT")?, "PERSISTENT")?;
-        let lcpp_port = parse_u16(&lookup(env, file, "LCPP_PORT")?, "LCPP_PORT")?;
+        let upstreams = parse_upstreams(env, file)?;
+        let balancer_algo = match opt_lookup(env, file, "BALANCER_ALGO") {
+            Some(raw) if !raw.trim().is_empty() => BalancerAlgo::parse(&raw)?,
+            _ => BalancerAlgo::default(),
+        };
         let lcpp_nparallel = parse_u32(&lookup(env, file, "LCPP_NPARALLEL")?, "LCPP_NPARALLEL")?;
         let proxy_port = parse_u16(&lookup(env, file, "PROXY_PORT")?, "PROXY_PORT")?;
 
@@ -114,7 +168,8 @@ impl Config {
 
         let cfg = Config {
             persistent,
-            lcpp_port,
+            upstreams,
+            balancer_algo,
             lcpp_nparallel,
             proxy_port,
             proxy_bind,
@@ -224,6 +279,50 @@ fn parse_bool(raw: &str, key: &str) -> Result<bool, Error> {
             "{key} must be true or false, got `{other}`"
         ))),
     }
+}
+
+/// Parse the upstream list.
+///
+/// `LCPP_UPSTREAMS` is a comma-separated list of `port` or `host:port`
+/// entries (bare port ⇒ `127.0.0.1`). When it is absent, `LCPP_PORT` provides
+/// a single localhost upstream. At least one upstream is required.
+fn parse_upstreams(
+    env: &HashMap<String, String>,
+    file: &HashMap<String, String>,
+) -> Result<Vec<UpstreamConfig>, Error> {
+    let raw = opt_lookup(env, file, "LCPP_UPSTREAMS")
+        .or_else(|| opt_lookup(env, file, "LCPP_PORT"))
+        .ok_or_else(|| {
+            Error::Config(
+                "LCPP_UPSTREAMS (or LCPP_PORT) must be set to at least one endpoint".to_string(),
+            )
+        })?;
+
+    let mut upstreams = Vec::new();
+    for part in raw.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (host, port) = match entry.split_once(':') {
+            Some((h, p)) => (h.trim().to_string(), p.trim()),
+            None => ("127.0.0.1".to_string(), entry),
+        };
+        if host.is_empty() {
+            return Err(Error::Config(format!(
+                "LCPP_UPSTREAMS entry `{entry}` has an empty host"
+            )));
+        }
+        let port = parse_u16(port, "LCPP_UPSTREAMS")?;
+        upstreams.push(UpstreamConfig { host, port });
+    }
+
+    if upstreams.is_empty() {
+        return Err(Error::Config(
+            "LCPP_UPSTREAMS (or LCPP_PORT) must list at least one endpoint".to_string(),
+        ));
+    }
+    Ok(upstreams)
 }
 
 fn parse_u16(raw: &str, key: &str) -> Result<u16, Error> {
@@ -421,7 +520,10 @@ mod tests {
         let file = HashMap::new();
         let cfg = Config::resolve(&env, &file).unwrap();
         assert!(!cfg.persistent);
-        assert_eq!(cfg.lcpp_port, 8080);
+        assert_eq!(cfg.upstreams.len(), 1);
+        assert_eq!(cfg.upstreams[0].host, "127.0.0.1");
+        assert_eq!(cfg.upstreams[0].port, 8080);
+        assert_eq!(cfg.balancer_algo, BalancerAlgo::RoundRobin);
         assert_eq!(cfg.lcpp_nparallel, 4);
         assert_eq!(cfg.proxy_port, 9090);
         assert_eq!(cfg.proxy_bind, "127.0.0.1");
@@ -432,6 +534,101 @@ mod tests {
         assert_eq!(cfg.max_body_bytes, 16_777_216);
         assert_eq!(cfg.max_concurrent_connections, 256);
         assert_eq!(cfg.proxy_allowed_cidrs.len(), 0);
+    }
+
+    #[test]
+    fn parses_upstreams_list() {
+        let env = env_with(&[
+            ("PERSISTENT", "false"),
+            ("LCPP_UPSTREAMS", "8080, 10.0.0.2:9001 , example.com:11434"),
+            ("LCPP_NPARALLEL", "4"),
+            ("PROXY_PORT", "9090"),
+        ]);
+        let file = HashMap::new();
+        let cfg = Config::resolve(&env, &file).unwrap();
+        assert_eq!(cfg.upstreams.len(), 3);
+        assert_eq!(cfg.upstreams[0].host, "127.0.0.1");
+        assert_eq!(cfg.upstreams[0].port, 8080);
+        assert_eq!(cfg.upstreams[1].host, "10.0.0.2");
+        assert_eq!(cfg.upstreams[1].port, 9001);
+        assert_eq!(cfg.upstreams[2].host, "example.com");
+        assert_eq!(cfg.upstreams[2].port, 11434);
+    }
+
+    #[test]
+    fn upstreams_falls_back_to_lcpp_port() {
+        let env = env_with(&[
+            ("PERSISTENT", "false"),
+            ("LCPP_PORT", "1234"),
+            ("LCPP_NPARALLEL", "4"),
+            ("PROXY_PORT", "9090"),
+        ]);
+        let file = HashMap::new();
+        let cfg = Config::resolve(&env, &file).unwrap();
+        assert_eq!(cfg.upstreams.len(), 1);
+        assert_eq!(cfg.upstreams[0].host, "127.0.0.1");
+        assert_eq!(cfg.upstreams[0].port, 1234);
+    }
+
+    #[test]
+    fn empty_upstreams_is_error() {
+        let env = env_with(&[
+            ("PERSISTENT", "false"),
+            ("LCPP_UPSTREAMS", " , "),
+            ("LCPP_NPARALLEL", "4"),
+            ("PROXY_PORT", "9090"),
+        ]);
+        let file = HashMap::new();
+        assert!(Config::resolve(&env, &file).is_err());
+    }
+
+    #[test]
+    fn upstream_bad_port_is_error() {
+        let env = env_with(&[
+            ("PERSISTENT", "false"),
+            ("LCPP_UPSTREAMS", "abc:99999"),
+            ("LCPP_NPARALLEL", "4"),
+            ("PROXY_PORT", "9090"),
+        ]);
+        let file = HashMap::new();
+        assert!(Config::resolve(&env, &file).is_err());
+    }
+
+    #[test]
+    fn parses_balancer_algo() {
+        let mut env = env_with(REQUIRED);
+        env.insert("BALANCER_ALGO".into(), "least-connections".into());
+        let file = HashMap::new();
+        let cfg = Config::resolve(&env, &file).unwrap();
+        assert_eq!(cfg.balancer_algo, BalancerAlgo::LeastConnections);
+    }
+
+    #[test]
+    fn balancer_algo_aliases_and_case() {
+        for (raw, want) in [
+            ("ROUND-ROBIN", BalancerAlgo::RoundRobin),
+            ("rr", BalancerAlgo::RoundRobin),
+            ("Least_Connections", BalancerAlgo::LeastConnections),
+            ("least", BalancerAlgo::LeastConnections),
+        ] {
+            assert_eq!(BalancerAlgo::parse(raw).unwrap(), want);
+        }
+        // Empty / whitespace falls back to the default.
+        let mut env = env_with(REQUIRED);
+        env.insert("BALANCER_ALGO".into(), "   ".into());
+        let cfg = Config::resolve(&env, &HashMap::new()).unwrap();
+        assert_eq!(cfg.balancer_algo, BalancerAlgo::RoundRobin);
+    }
+
+    #[test]
+    fn invalid_balancer_algo_is_error() {
+        let mut env = env_with(REQUIRED);
+        env.insert("BALANCER_ALGO".into(), "magic".into());
+        let file = HashMap::new();
+        assert!(matches!(
+            Config::resolve(&env, &file),
+            Err(Error::Config(_))
+        ));
     }
 
     #[test]
@@ -451,7 +648,7 @@ mod tests {
         let mut file = HashMap::new();
         file.insert("LCPP_PORT".into(), "2222".into());
         let cfg = Config::resolve(&env, &file).unwrap();
-        assert_eq!(cfg.lcpp_port, 1111);
+        assert_eq!(cfg.upstreams[0].port, 1111);
     }
 
     #[test]

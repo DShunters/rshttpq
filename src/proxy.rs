@@ -22,12 +22,12 @@ const BUF_SIZE: usize = 64 * 1024;
 pub fn forward_and_stream(
     req: &Request,
     client: &mut TcpStream,
-    lcpp_port: u16,
+    host: &str,
+    port: u16,
     response_started: &mut bool,
 ) -> Result<bool, Error> {
-    let host = format!("127.0.0.1:{lcpp_port}");
-    let addr = format!("127.0.0.1:{lcpp_port}");
-    let socket_addr = addr
+    let host_port = format!("{host}:{port}");
+    let socket_addr = (host, port)
         .to_socket_addrs()
         .map_err(|e| Error::Upstream(format!("resolve upstream: {e}")))?
         .next()
@@ -38,7 +38,7 @@ pub fn forward_and_stream(
     upstream.set_read_timeout(Some(UPSTREAM_IO_TIMEOUT)).ok();
     upstream.set_write_timeout(Some(UPSTREAM_IO_TIMEOUT)).ok();
 
-    let req_bytes = encode_upstream_request(req, &host);
+    let req_bytes = encode_upstream_request(req, &host_port);
     upstream
         .write_all(&req_bytes)
         .map_err(|e| Error::Upstream(format!("write upstream: {e}")))?;

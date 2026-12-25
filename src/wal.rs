@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -125,7 +125,8 @@ fn parse_records(data: &[u8]) -> Vec<ParsedRecord> {
         if record_len != FIXED_HEADER_LEN + payload_len {
             break;
         }
-        if pos + record_len > data.len() {
+        // The CRC (4 bytes) follows the record; require it to be fully present.
+        if pos + record_len + 4 > data.len() {
             break;
         }
         let payload = data[pos + FIXED_HEADER_LEN..pos + FIXED_HEADER_LEN + payload_len].to_vec();
@@ -363,7 +364,7 @@ impl Wal {
         set_mode(dir, 0o700)?;
         let epoch = state.next_epoch;
         let current_file = dir.join(wal_filename(epoch));
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -372,6 +373,8 @@ impl Wal {
             .map_err(|e| wal_err(&e))?;
         set_mode(&current_file, 0o600)?;
         let file_size = file.metadata().map_err(|e| wal_err(&e))?.len();
+        // Continue appending after any existing content (restart or rotation).
+        file.seek(SeekFrom::End(0)).map_err(|e| wal_err(&e))?;
         Ok(Wal {
             dir: dir.to_path_buf(),
             file,
@@ -473,7 +476,9 @@ impl Wal {
             .write(true)
             .open(&self.current_file)
             .map_err(|e| wal_err(&e))?;
-        self.file_size = live.iter().map(|r| u64::from(r.record_len)).sum();
+        self.file.seek(SeekFrom::End(0)).map_err(|e| wal_err(&e))?;
+        // Each record occupies `record_len` plus its 4-byte CRC.
+        self.file_size = live.iter().map(|r| u64::from(r.record_len) + 4).sum();
         self.record_count = live.len() as u64;
         Ok(())
     }
@@ -585,5 +590,74 @@ mod tests {
         assert_eq!(replayed.next_id, 3);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_appends_not_overwrites() {
+        let dir = std::env::temp_dir().join(format!("wal-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let req1 = Request {
+            method: "GET".into(),
+            path: "/a".into(),
+            version: HttpVersion::Http11,
+            headers: vec![],
+            body: b"body-a".to_vec(),
+        };
+        let req2 = Request {
+            method: "GET".into(),
+            path: "/b".into(),
+            version: HttpVersion::Http11,
+            headers: vec![],
+            body: b"body-b".to_vec(),
+        };
+
+        let state = ReplayResult {
+            next_lsn: 0,
+            next_id: 1,
+            next_epoch: 1,
+            record_count: 0,
+            up_to_lsn: 0,
+            restored: vec![],
+        };
+        // Run 1: enqueue two requests.
+        let mut wal = Wal::open_with(&dir, &state).unwrap();
+        let lsn1 = wal.write_enqueue(1, &req1).unwrap();
+        let _lsn2 = wal.write_enqueue(2, &req2).unwrap();
+        drop(wal);
+
+        // Run 2 (restart): replay, reopen, dispatch request 1.
+        let replayed = replay(&dir).unwrap();
+        assert_eq!(replayed.restored.len(), 2);
+        let mut wal = Wal::open_with(&dir, &replayed).unwrap();
+        wal.write_dispatched(1, Some(lsn1)).unwrap();
+        drop(wal);
+
+        // Run 3 (restart): request 2 must survive (the dispatch did not
+        // overwrite the start of the file).
+        let replayed = replay(&dir).unwrap();
+        let ids: Vec<u64> = replayed.restored.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![2]);
+        assert_eq!(replayed.restored[0].1.path, "/b");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_stops_at_truncated_crc() {
+        let req = Request {
+            method: "GET".into(),
+            path: "/a".into(),
+            version: HttpVersion::Http11,
+            headers: vec![],
+            body: b"data".to_vec(),
+        };
+        let payload = serialize_request(&req);
+        let record = encode_record(0, RECORD_ENQUEUE, 1, &payload);
+        // Drop the trailing CRC: the record is incomplete and must be ignored.
+        let truncated = &record[..record.len() - 4];
+        let parsed = parse_records(truncated);
+        assert_eq!(parsed.len(), 0);
     }
 }
